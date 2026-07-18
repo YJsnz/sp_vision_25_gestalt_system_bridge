@@ -27,6 +27,10 @@
 #include <opencv2/opencv.hpp>
 #include <yaml-cpp/yaml.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include "io/command.hpp"
 #include "io/gestalt/game_link.hpp"
 #include "io/gestalt/shared_frame_capture.hpp"
@@ -53,8 +57,87 @@ constexpr double kRedOutpostX = -3.81, kRedOutpostY = -2.83;
 constexpr double kStandoffXcm = 13.0, kStandoffYcm = -306.0;
 constexpr double kMaxEngagementTimeoutSeconds = 24.0 * 60.0 * 60.0;
 constexpr int kRedTeamId = 0;
-constexpr int kSentryClassId = 1004;
-constexpr int kHachisenEntityConfigId = 66000005;
+
+#ifdef _WIN32
+class RawMouseInput
+{
+public:
+  RawMouseInput() : worker_([this] { run(); }) {}
+
+  ~RawMouseInput()
+  {
+    const DWORD thread_id = thread_id_.load();
+    if (thread_id != 0) PostThreadMessage(thread_id, WM_QUIT, 0, 0);
+    if (worker_.joinable()) worker_.join();
+  }
+
+  std::pair<long, long> consume()
+  {
+    return {dx_.exchange(0), dy_.exchange(0)};
+  }
+
+private:
+  static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+  {
+    auto * self = reinterpret_cast<RawMouseInput *>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
+      const auto * create = reinterpret_cast<CREATESTRUCT *>(lparam);
+      self = static_cast<RawMouseInput *>(create->lpCreateParams);
+      SetWindowLongPtr(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    }
+    if (message == WM_INPUT && self) {
+      RAWINPUT input{};
+      UINT size = sizeof(input);
+      if (
+        GetRawInputData(
+          reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &input, &size,
+          sizeof(RAWINPUTHEADER)) == size &&
+        input.header.dwType == RIM_TYPEMOUSE &&
+        (input.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+        self->dx_.fetch_add(input.data.mouse.lLastX);
+        self->dy_.fetch_add(input.data.mouse.lLastY);
+      }
+      return 0;
+    }
+    return DefWindowProc(hwnd, message, wparam, lparam);
+  }
+
+  void run()
+  {
+    thread_id_.store(GetCurrentThreadId());
+    const HINSTANCE instance = GetModuleHandle(nullptr);
+    constexpr wchar_t kWindowClass[] = L"GestaltRawMouseInput";
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = window_proc;
+    wc.hInstance = instance;
+    wc.lpszClassName = kWindowClass;
+    RegisterClassW(&wc);
+    const HWND hwnd = CreateWindowExW(
+      0, kWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, instance, this);
+    if (!hwnd) return;
+    RAWINPUTDEVICE device{};
+    device.usUsagePage = 0x01;
+    device.usUsage = 0x02;
+    device.dwFlags = RIDEV_INPUTSINK;
+    device.hwndTarget = hwnd;
+    if (!RegisterRawInputDevices(&device, 1, sizeof(device))) {
+      DestroyWindow(hwnd);
+      return;
+    }
+    MSG message{};
+    while (GetMessage(&message, nullptr, 0, 0) > 0) {
+      TranslateMessage(&message);
+      DispatchMessage(&message);
+    }
+    DestroyWindow(hwnd);
+  }
+
+  std::atomic<long> dx_{0};
+  std::atomic<long> dy_{0};
+  std::atomic<DWORD> thread_id_{0};
+  std::thread worker_;
+};
+#endif
 
 enum class TakeoverGateResult
 {
@@ -287,6 +370,7 @@ int main(int argc, char ** argv)
     "{record       | 1                   | per-frame est-vs-gt jsonl to gestalt_record.jsonl}"
     "{setup        | 1                   | run prep-stage spawn/drive/claim sequence}"
     "{fire         | 1                   | allow trigger pulls}"
+    "{keyboard     | 0                   | WASD chassis navigation; E toggles auto-aim}"
     "{timeout      | 800                 | engagement wall-clock budget, s (0, 86400]}"
     "{dumpui       | 0                   | write every Nth annotated debug frame to ui_dump/ (0 = off)}");
   const int port = cli.get<int>("@ws-port");
@@ -299,6 +383,7 @@ int main(int argc, char ** argv)
   (void)mode_basic;  // basic-mode scaffolding pending; observe/ekf active
   const bool do_setup = cli.get<int>("setup") != 0;
   const bool allow_fire = cli.get<int>("fire") != 0;
+  const bool keyboard_mode = cli.get<int>("keyboard") != 0;
   const double timeout_s = cli.get<double>("timeout");
   const int dump_ui_every = cli.get<int>("dumpui");
   if (
@@ -372,6 +457,10 @@ int main(int argc, char ** argv)
   std::string bench_shooter_entity = "66000008";  // Mario assault infantry
   int bench_shooter_class = 1003;                 // sentry bench: 66000012 / 1004
   int bench_allowance = 300;                      // 17mm budget per round
+  int bench_shooter_move_mode = 5;
+  int bench_shooter_marker = -1;
+  std::vector<double> bench_shooter_goal_cm{-450.0, 300.0};
+  double bench_shooter_goal_radius_cm = 70.0;
   std::string bench_target = "outpost";           // outpost | vehicle
   int bench_target_pid = 92001;                   // RBNavLab player id of the target
   std::string bench_target_spawn, bench_target_drive, bench_target_spin;
@@ -383,6 +472,9 @@ int main(int argc, char ** argv)
   double bench_boot_pitch = 10.0;                 // outpost drum sits high; ground cars: 0
   bool bench_match = false;  // live-match takeover: spawn+claim pid 0, then start the match
   int bench_shooter_team = 1;  // 1 = blue (default), 0 = red
+  int keyboard_ammo = 550;
+  double keyboard_nav_lookahead_cm = 180.0;
+  double keyboard_mouse_sensitivity = 0.08;
   try {
     auto yroot = YAML::LoadFile(config);
     auto ystr = [&](const char * k, std::string & dst) {
@@ -393,6 +485,14 @@ int main(int argc, char ** argv)
       bench_shooter_class = yroot["bench_shooter_class"].as<int>();
     if (yroot["bench_allowance"].IsDefined())
       bench_allowance = yroot["bench_allowance"].as<int>();
+    if (yroot["bench_shooter_move_mode"].IsDefined())
+      bench_shooter_move_mode = yroot["bench_shooter_move_mode"].as<int>();
+    if (yroot["bench_shooter_marker"].IsDefined())
+      bench_shooter_marker = yroot["bench_shooter_marker"].as<int>();
+    if (yroot["bench_shooter_goal_cm"].IsDefined())
+      bench_shooter_goal_cm = yroot["bench_shooter_goal_cm"].as<std::vector<double>>();
+    if (yroot["bench_shooter_goal_radius_cm"].IsDefined())
+      bench_shooter_goal_radius_cm = yroot["bench_shooter_goal_radius_cm"].as<double>();
     ystr("bench_target", bench_target);
     if (yroot["bench_target_pid"].IsDefined())
       bench_target_pid = yroot["bench_target_pid"].as<int>();
@@ -414,6 +514,12 @@ int main(int argc, char ** argv)
     if (yroot["bench_match"].IsDefined()) bench_match = yroot["bench_match"].as<bool>();
     if (yroot["bench_shooter_team"].IsDefined())
       bench_shooter_team = yroot["bench_shooter_team"].as<int>();
+    if (yroot["keyboard_ammo"].IsDefined())
+      keyboard_ammo = yroot["keyboard_ammo"].as<int>();
+    if (yroot["keyboard_nav_lookahead_cm"].IsDefined())
+      keyboard_nav_lookahead_cm = yroot["keyboard_nav_lookahead_cm"].as<double>();
+    if (yroot["keyboard_mouse_sensitivity"].IsDefined())
+      keyboard_mouse_sensitivity = yroot["keyboard_mouse_sensitivity"].as<double>();
   } catch (...) {
   }
   int bench_shooter_entity_id = -1;
@@ -436,11 +542,20 @@ int main(int argc, char ** argv)
     return 2;
   }
   if (
-    bench_match &&
-    (bench_shooter_entity_id != kHachisenEntityConfigId ||
-     bench_shooter_class != kSentryClassId || bench_shooter_team != kRedTeamId)) {
+    keyboard_mode &&
+    (keyboard_ammo <= 0 || keyboard_nav_lookahead_cm < 50.0 ||
+     !std::isfinite(keyboard_mouse_sensitivity) || keyboard_mouse_sensitivity <= 0.0)) {
     tools::logger()->error(
-      "[gestalt] match config must be red HACHISEN: entity={} class={} team={}",
+      "[gestalt] invalid keyboard controls: ammo={} lookahead_cm={} mouse_sensitivity={}",
+      keyboard_ammo, keyboard_nav_lookahead_cm, keyboard_mouse_sensitivity);
+    return 2;
+  }
+  if (
+    bench_match &&
+    (bench_shooter_entity_id <= 0 || bench_shooter_class <= 0 ||
+     bench_shooter_team != kRedTeamId)) {
+    tools::logger()->error(
+      "[gestalt] match config requires a valid red robot: entity={} class={} team={}",
       bench_shooter_entity, bench_shooter_class, bench_shooter_team);
     return 2;
   }
@@ -502,12 +617,14 @@ int main(int argc, char ** argv)
     return observed_match_end;
   };
 
-  auto is_expected_match_sentry = [&](int map_id) {
+  auto is_expected_match_robot = [&](int map_id) {
     return map_id > 0 &&
            static_cast<int>(link.attr(map_id, ga::kPlayerId).value_or(-1)) == 0 &&
-           static_cast<int>(link.attr(map_id, ga::kTeamId).value_or(-1)) == kRedTeamId &&
-           static_cast<int>(link.attr(map_id, ga::kClass).value_or(-1)) == kSentryClassId &&
-           link.player_entity_config(0).value_or(-1) == kHachisenEntityConfigId;
+           static_cast<int>(link.attr(map_id, ga::kTeamId).value_or(-1)) ==
+             bench_shooter_team &&
+           static_cast<int>(link.attr(map_id, ga::kClass).value_or(-1)) ==
+             bench_shooter_class &&
+           link.player_entity_config(0).value_or(-1) == bench_shooter_entity_id;
   };
 
   auto ensure_frame_stream = [&](const std::function<bool()> & interrupted = {}) {
@@ -713,7 +830,7 @@ int main(int argc, char ** argv)
       ? std::max(
           0.0,
           std::chrono::duration<double>(*engagement_deadline - readiness_started).count())
-      : 30.0;
+      : 90.0;
     bool readiness_satisfied = false;
     bool readiness_match_ended = false;
     const bool readiness_wait_completed = wait_for(
@@ -752,7 +869,7 @@ int main(int argc, char ** argv)
     if (!actuator_ready) {
       const char * readiness_stop = readiness_match_ended
         ? "match-ended"
-        : (use_engagement_deadline ? "match-deadline" : "pre-match-30s-limit");
+        : (use_engagement_deadline ? "match-deadline" : "pre-match-90s-limit");
       tools::logger()->error(
         "[gestalt] {} takeover gate failed: actuator not physically ready map={} "
         "hp={:.0f} defeated={:.0f} can_operate={:.0f} chassis_online={:.0f} "
@@ -921,7 +1038,7 @@ int main(int argc, char ** argv)
       (!pid_map || (pid_health && *pid_health <= 0));
     const bool expected_map = terminal_inactive || (pid_map && *pid_map == sentry);
     const bool expected_identity =
-      !bench_match || terminal_inactive || (pid_map && is_expected_match_sentry(*pid_map));
+      !bench_match || terminal_inactive || (pid_map && is_expected_match_robot(*pid_map));
     const double yaw = link.attr(release_map, ga::kTurretYaw).value_or(0.0);
     const double pitch = link.attr(release_map, ga::kTurretPitch).value_or(0.0);
     link.exec(fmt::format("UEExec RBExtAim {} {:.2f} {:.2f} 0", ext_pid, yaw, pitch));
@@ -938,7 +1055,7 @@ int main(int argc, char ** argv)
       5, 0.1);
     const bool release_identity =
       !bench_match || terminal_inactive ||
-      (observed_release_map > 0 && is_expected_match_sentry(observed_release_map));
+      (observed_release_map > 0 && is_expected_match_robot(observed_release_map));
     // With no live target at natural settlement, explicit claim/release was
     // sent and the heartbeat has remained stopped throughout the 5s validation
     // window above. A recycled map may retain stale mode=90 in this client's
@@ -1032,22 +1149,22 @@ int main(int argc, char ** argv)
           if (!require_pre_match_ws("spawn-wait")) return true;
           auto cur = link.find_player(0);
           return cur && *cur > prev_map && link.attr(*cur, ga::kHealth).value_or(0) > 0 &&
-                 is_expected_match_sentry(*cur);
+                 is_expected_match_robot(*cur);
         },
         15);
       if (!require_pre_match_ws("spawn-wait")) return 2;
       spawned = spawn_wait_completed;
     }
     if (!spawned) {
-      tools::logger()->error("[gestalt] match sentry spawn failed after retries");
+      tools::logger()->error("[gestalt] match robot spawn failed after retries");
       return 1;
     }
     const auto spawned_map = link.find_player(0);
     if (!require_pre_match_ws("spawn-identity") || !spawned_map) return 2;
     sentry = *spawned_map;
-    if (!is_expected_match_sentry(sentry)) {
+    if (!is_expected_match_robot(sentry)) {
       tools::logger()->error(
-        "[gestalt] spawned pid 0 failed red HACHISEN identity gate: map={} class={} team={} "
+        "[gestalt] spawned pid 0 failed configured robot identity gate: map={} class={} team={} "
         "entity_config={}",
         sentry, link.attr(sentry, ga::kClass).value_or(-1),
         link.attr(sentry, ga::kTeamId).value_or(-1), link.player_entity_config(0).value_or(-1));
@@ -1078,8 +1195,31 @@ int main(int argc, char ** argv)
     }
     // One-time starting ammo grant (Respawn leaves the player allowance at 0);
     // in-match resupply afterwards is the built-in AI's business.
+    if (keyboard_mode) {
+      const std::pair<std::string, const char *> keyboard_setup_commands[] = {
+        {fmt::format("SetAttribute 0 {} 1", ga::kInvincible), "keyboard-invincible"},
+        {fmt::format("SetAttribute 0 {} {}", ga::kAllowance17mm, keyboard_ammo),
+         "keyboard-allowance"},
+        {fmt::format("SetAttribute 0 {} {}", ga::kReal17mm, keyboard_ammo),
+         "keyboard-magazine"},
+        {fmt::format("SetAttribute 0 {} 0", ga::kWeakened), "keyboard-not-weakened"},
+        {fmt::format("SetAttribute 0 {} 0", ga::kDefeated), "keyboard-not-defeated"},
+        {fmt::format("SetAttribute 0 {} 1", ga::kCanOperate), "keyboard-can-operate"},
+        {fmt::format("SetAttribute 0 {} 1", ga::kIsChassisOnline),
+         "keyboard-chassis-online"},
+        {fmt::format("SetAttribute 0 {} 2", ga::kMoveMode), "keyboard-hold"},
+      };
+      for (const auto & [command, stage] : keyboard_setup_commands) {
+        if (pre_match_exec(command, stage)) continue;
+        release_takeover("pre-match-generation-failure");
+        return 2;
+      }
+    }
     const std::pair<std::string, const char *> pre_match_commands[] = {
-      {fmt::format("SetAttribute 0 {} {}", ga::kAllowance17mm, bench_allowance), "ammo"},
+      {fmt::format(
+         "SetAttribute 0 {} {}", ga::kAllowance17mm,
+         keyboard_mode ? keyboard_ammo : bench_allowance),
+       "ammo"},
       {"UEExec r.MotionBlurQuality 0", "motion-blur"},
       {"UEExec r.AntiAliasingMethod 1", "anti-aliasing"},
       {"UEExec r.RobotNav.DebugDraw 0", "nav-debug"},
@@ -1165,7 +1305,7 @@ int main(int argc, char ** argv)
       "[gestalt] pre-match verified WS generation output={}",
       *verified_control_ws_generation);
     tools::logger()->info(
-      "[gestalt] match takeover: sentry map={} pid=0 team={} hp={} match_status={}", sentry,
+      "[gestalt] match takeover: robot map={} pid=0 team={} hp={} match_status={}", sentry,
       bench_shooter_team, link.attr(sentry, ga::kHealth).value_or(-1), link.match_status());
   } else {
   // ---------- prep-stage setup (mirrors tools/outpost_benchmark.py) ----------
@@ -1238,9 +1378,18 @@ int main(int argc, char ** argv)
       // Marker_40: the match strategy drives AIMoveMode=6 to the exact
       // GMapInfo.DeploymentBlue point (-5.20, 8.50)m.  Marker_40 is only the
       // broad deployment zone and its center may be off the usable navmesh.
-      constexpr double kOutpostLobXcm = -450.0;
-      constexpr double kOutpostLobYcm = 300.0;
-      link.exec(fmt::format("SetAttribute 0 {} 5", ga::kMoveMode));
+      if (bench_shooter_goal_cm.size() < 2) {
+        tools::logger()->error("[gestalt] shooter drive requires bench_shooter_goal_cm [x,y]");
+        return 2;
+      }
+      const double shooter_goal_x_cm = bench_shooter_goal_cm[0];
+      const double shooter_goal_y_cm = bench_shooter_goal_cm[1];
+      if (bench_shooter_marker >= 0) {
+        link.exec(fmt::format(
+          "SetAttribute 0 {} {}", ga::kMoveMarker, bench_shooter_marker));
+      }
+      link.exec(fmt::format(
+        "SetAttribute 0 {} {}", ga::kMoveMode, bench_shooter_move_mode));
       auto t_drive_end =
         std::chrono::steady_clock::now() + std::chrono::duration<double>(120);
       int tick = 0;
@@ -1248,14 +1397,16 @@ int main(int argc, char ** argv)
         auto x = link.attr(sentry, ga::kPosX), y = link.attr(sentry, ga::kPosY);
         if (tick % 2 == 0 && x && y) {
           tools::logger()->info(
-            "[gestalt] outpost-lob drive pos=({:.2f},{:.2f})m goal=(-4.50,3.00)m "
-            "error={:.2f}m",
-            *x / 100.0, *y / 100.0,
-            std::hypot(*x - kOutpostLobXcm, *y - kOutpostLobYcm) / 100.0);
+            "[gestalt] shooter drive mode={} marker={} pos=({:.2f},{:.2f})m "
+            "goal=({:.2f},{:.2f})m error={:.2f}m",
+            bench_shooter_move_mode, bench_shooter_marker, *x / 100.0, *y / 100.0,
+            shooter_goal_x_cm / 100.0, shooter_goal_y_cm / 100.0,
+            std::hypot(*x - shooter_goal_x_cm, *y - shooter_goal_y_cm) / 100.0);
         }
         if (
           x && y &&
-          std::hypot(*x - kOutpostLobXcm, *y - kOutpostLobYcm) < 70.0) {
+          std::hypot(*x - shooter_goal_x_cm, *y - shooter_goal_y_cm) <
+            bench_shooter_goal_radius_cm) {
           arrived = true;
           break;
         }
@@ -1634,6 +1785,24 @@ int main(int argc, char ** argv)
     release_takeover("generation-changed-before-loop");
     return 2;
   }
+  bool autoaim_enabled = !keyboard_mode;
+  bool toggle_was_down = false;
+  auto next_nav_command = std::chrono::steady_clock::now();
+  auto next_manual_aim_command = next_nav_command;
+  auto next_mouse_log = next_nav_command;
+  auto next_keyboard_maintenance = next_nav_command;
+  double manual_yaw_deg = link.attr(sentry, ga::kTurretYaw).value_or(0.0);
+  double manual_pitch_deg = link.attr(sentry, ga::kTurretPitch).value_or(0.0);
+#ifdef _WIN32
+  RawMouseInput raw_mouse;
+  int previous_forward = 0;
+  int previous_right = 0;
+#endif
+  if (keyboard_mode) {
+    tools::logger()->info(
+      "[keyboard] enabled: WASD=chassis navigation, E=toggle auto-aim (starts OFF), "
+      "Q in reprojection=quit");
+  }
   bool ws_continuity_clean = true;
   bool frame_writer_contract_ok = cap.process_id() != 0;
   bool capture_recovery_pending = false;
@@ -1698,10 +1867,10 @@ int main(int argc, char ** argv)
         phase, sentry, current.value_or(-1));
       return outcome(TakeoverGateResult::kFailed);
     }
-    if (bench_match && !is_expected_match_sentry(*current)) {
+    if (bench_match && !is_expected_match_robot(*current)) {
       identity_contract_ok = false;
       tools::logger()->error(
-        "[gestalt] {} re-arm failed red HACHISEN identity: map={} class={} team={} config={}",
+        "[gestalt] {} re-arm failed configured robot identity: map={} class={} team={} config={}",
         phase, *current, link.attr(*current, ga::kClass).value_or(-1),
         link.attr(*current, ga::kTeamId).value_or(-1),
         link.player_entity_config(ext_pid).value_or(-1));
@@ -1969,11 +2138,11 @@ int main(int argc, char ** argv)
         // accepting the same map cannot mistake the old live snapshot for a
         // revive.
         if (cur && *cur >= dead_map && link.attr(*cur, ga::kHealth).value_or(0) > 0) {
-          if (!is_expected_match_sentry(*cur)) {
+          if (!is_expected_match_robot(*cur)) {
             identity_contract_ok = false;
             revive_identity_failed = true;
             tools::logger()->error(
-              "[gestalt] revived pid 0 is not red HACHISEN: map={} class={} team={} config={}",
+              "[gestalt] revived pid 0 failed configured robot identity: map={} class={} team={} config={}",
               *cur, link.attr(*cur, ga::kClass).value_or(-1),
               link.attr(*cur, ga::kTeamId).value_or(-1),
               link.player_entity_config(0).value_or(-1));
@@ -1985,7 +2154,7 @@ int main(int argc, char ** argv)
         const double rp = link.attr(dead_map, ga::kReviveProgress).value_or(0);
         const double rpm = link.attr(dead_map, ga::kReviveProgressMax).value_or(0);
         cv::Mat card(720, 1280, CV_8UC3, cv::Scalar(25, 25, 25));
-        tools::draw_text(card, "SENTRY DOWN", {500, 320}, {0, 0, 255});
+        tools::draw_text(card, "ROBOT DOWN", {500, 320}, {0, 0, 255});
         tools::draw_text(
           card,
           fmt::format("revive {:.0f}/{:.0f}  waited {:.0f}s  lives_lost {}", rp, rpm, waited,
@@ -2043,6 +2212,123 @@ int main(int argc, char ** argv)
     if (observe_engagement_match_end()) break;
 
     auto now = std::chrono::steady_clock::now();
+
+#ifdef _WIN32
+    if (keyboard_mode) {
+      if (now >= next_keyboard_maintenance) {
+        const bool maintained =
+          link.exec_if_generation(
+            fmt::format("SetAttribute {} {} 1", ext_pid, ga::kInvincible), ws_generation) &&
+          link.exec_if_generation(
+            fmt::format(
+              "SetAttribute {} {} {}", ext_pid, ga::kAllowance17mm, keyboard_ammo),
+            ws_generation) &&
+          link.exec_if_generation(
+            fmt::format("SetAttribute {} {} {}", ext_pid, ga::kReal17mm, keyboard_ammo),
+            ws_generation);
+        if (!maintained) {
+          ws_continuity_clean = false;
+          claim_heartbeat.pause();
+        }
+        next_keyboard_maintenance = now + 1s;
+      }
+      const HWND foreground_window = GetForegroundWindow();
+      DWORD foreground_pid = 0;
+      GetWindowThreadProcessId(foreground_window, &foreground_pid);
+      const bool accepts_keyboard =
+        foreground_pid == GetCurrentProcessId() || foreground_pid == cap.process_id();
+      const bool toggle_down = accepts_keyboard && (GetAsyncKeyState('E') & 0x8000) != 0;
+      if (toggle_down && !toggle_was_down) {
+        autoaim_enabled = !autoaim_enabled;
+        scan_active = false;
+        if (!autoaim_enabled) {
+          release_fire(true);
+          manual_yaw_deg = link.attr(sentry, ga::kTurretYaw).value_or(manual_yaw_deg);
+          manual_pitch_deg = link.attr(sentry, ga::kTurretPitch).value_or(manual_pitch_deg);
+        }
+        tools::logger()->info(
+          "[keyboard] auto-aim {}", autoaim_enabled ? "ON" : "OFF");
+      }
+      toggle_was_down = toggle_down;
+
+      if (!autoaim_enabled && now >= next_manual_aim_command) {
+        const auto [mouse_dx, mouse_dy] = raw_mouse.consume();
+        if (accepts_keyboard) {
+          manual_yaw_deg += mouse_dx * keyboard_mouse_sensitivity;
+          manual_pitch_deg = std::clamp(
+            manual_pitch_deg - mouse_dy * keyboard_mouse_sensitivity, -40.0, 40.0);
+          manual_yaw_deg = std::remainder(manual_yaw_deg, 360.0);
+          if ((mouse_dx != 0 || mouse_dy != 0) && now >= next_mouse_log) {
+            tools::logger()->info(
+              "[mouse] raw dx={} dy={} target_yaw={:.2f} target_pitch={:.2f}", mouse_dx,
+              mouse_dy, manual_yaw_deg, manual_pitch_deg);
+            next_mouse_log = now + 500ms;
+          }
+        }
+        if (!link.exec_if_generation(
+              fmt::format(
+                "UEExec RBExtAim {} {:.2f} {:.2f} 0", ext_pid, manual_yaw_deg,
+                manual_pitch_deg),
+              ws_generation)) {
+          ws_continuity_clean = false;
+          claim_heartbeat.pause();
+        } else {
+          cmds++;
+        }
+        next_manual_aim_command = now + 33ms;
+      }
+
+      const int forward =
+        accepts_keyboard ? ((GetAsyncKeyState('W') & 0x8000) != 0) -
+                             ((GetAsyncKeyState('S') & 0x8000) != 0)
+                         : 0;
+      const int right =
+        accepts_keyboard ? ((GetAsyncKeyState('D') & 0x8000) != 0) -
+                             ((GetAsyncKeyState('A') & 0x8000) != 0)
+                         : 0;
+      const bool nav_input_changed =
+        forward != previous_forward || right != previous_right;
+      if (nav_input_changed) {
+        tools::logger()->info(
+          "[keyboard] move forward={} right={} accepted={} foreground_pid={} capture_pid={}",
+          forward, right, accepts_keyboard, foreground_pid, cap.process_id());
+        previous_forward = forward;
+        previous_right = right;
+        next_nav_command = now;
+      }
+      const bool nav_active = forward != 0 || right != 0;
+      if (now >= next_nav_command) {
+        const auto x = link.attr(sentry, ga::kPosX);
+        const auto y = link.attr(sentry, ga::kPosY);
+        const auto z = link.attr(sentry, ga::kPosZ);
+        const auto yaw = link.attr(sentry, ga::kTurretYaw);
+        bool nav_sent = false;
+        if (nav_active && x && y && yaw) {
+          const double length = std::hypot(static_cast<double>(forward), static_cast<double>(right));
+          const double heading = *yaw * kDeg2Rad;
+          const double fwd_x = std::cos(heading), fwd_y = std::sin(heading);
+          const double right_x = -std::sin(heading), right_y = std::cos(heading);
+          const double target_x =
+            *x + keyboard_nav_lookahead_cm * (forward * fwd_x + right * right_x) / length;
+          const double target_y =
+            *y + keyboard_nav_lookahead_cm * (forward * fwd_y + right * right_y) / length;
+          nav_sent = link.exec_if_generation(
+            fmt::format(
+              "UEExec RBNavGoto {} {:.0f} {:.0f} {:.0f}", ext_pid, target_x, target_y,
+              z.value_or(0.0)),
+            ws_generation);
+        } else {
+          nav_sent = link.exec_if_generation(
+            fmt::format("SetAttribute {} {} 2", ext_pid, ga::kMoveMode), ws_generation);
+        }
+        if (!nav_sent) {
+          ws_continuity_clean = false;
+          claim_heartbeat.pause();
+        }
+        next_nav_command = now + (nav_active ? 1s : 250ms);
+      }
+    }
+#endif
 
     auto t_grab0 = std::chrono::steady_clock::now();
     auto frame = cap.grab(50);
@@ -2773,7 +3059,7 @@ int main(int argc, char ** argv)
     if (mode_observe) {
       // no commands in observe mode
     }
-    if (!mode_observe && command.control) {
+    if (!mode_observe && (!keyboard_mode || autoaim_enabled) && command.control) {
       if (observe_engagement_match_end()) break;
       Eigen::Vector3d gimbal_pos{tyaw, tpitch, 0};
       fire = allow_fire && shooter.shoot(command, aimer, targets, gimbal_pos);
@@ -2815,7 +3101,8 @@ int main(int argc, char ** argv)
       last_cmd = command;
       t_last_ctrl = now;
       scan_active = false;
-    } else if (bench_match && !mode_observe) {
+    } else if (
+      bench_match && !mode_observe && (!keyboard_mode || autoaim_enabled)) {
       // Release immediately on the first control->lost transition. Waiting for
       // the 2-second idle scan would otherwise leave a prior trigger pull held.
       release_fire();
@@ -2948,6 +3235,13 @@ int main(int argc, char ** argv)
       fmt::format("state:{} det:{}/{} hp:{:.0f} allow:{:.0f} shots:{:.0f}",
                   tracker.state(), det_frames, frames, hp, allow, fired),
       {10, 120}, {0, 255, 255});
+    if (keyboard_mode) {
+      tools::draw_text(
+        img,
+        fmt::format(
+          "KEYBOARD WASD:NAV  E:AUTOAIM {}", autoaim_enabled ? "ON" : "OFF"),
+        {10, 150}, autoaim_enabled ? cv::Scalar{0, 255, 0} : cv::Scalar{0, 128, 255});
+    }
 
     if (!targets.empty()) {
       auto target = targets.front();
@@ -2974,7 +3268,7 @@ int main(int argc, char ** argv)
       tools::draw_text(
         img, fmt::format("ekf w{:.2f} r{:.3f} d{:.2f}", x[7], x[8],
                          std::hypot(x[0], x[2])),
-        {10, 150}, {0, 255, 0});
+        {10, keyboard_mode ? 180 : 150}, {0, 255, 0});
     }
 
     {
@@ -3009,6 +3303,10 @@ int main(int argc, char ** argv)
   // Teardown is a hard safety boundary: clear the latched trigger before the
   // UI join, final telemetry delay, and ExtAimClaim release.
   release_fire(true);
+  if (keyboard_mode && ws_generation != 0) {
+    link.exec_if_generation(
+      fmt::format("SetAttribute {} {} 0", ext_pid, ga::kInvincible), ws_generation);
+  }
   ui_quit = true;
   if (ui_thread.joinable()) ui_thread.join();
 
@@ -3036,7 +3334,7 @@ int main(int argc, char ** argv)
   const bool final_identity_ok =
     identity_contract_ok &&
     (terminal_inactive_release_allowed ||
-     (final_pid_map && is_expected_match_sentry(*final_pid_map)));
+     (final_pid_map && is_expected_match_robot(*final_pid_map)));
   if (bench_match && !final_identity_ok) {
     tools::logger()->error(
       "[gestalt] RESULT identity gate failed: pid0_map={} controlled_map={} class={} team={} "
@@ -3091,7 +3389,7 @@ int main(int argc, char ** argv)
   tools::logger()->info(
     "[gestalt] RESULT={} hp {}->{} damaging_hits={} bullets={} hit_rate={:.3f} "
     "frames={} det_rate={:.3f} fire_cmds={} dmg_per_hit={} damage_dealt={:.0f} "
-    "lives_lost={} match_status={} match_end_seen={} takeover_gate={} pid0_hachisen={} "
+    "lives_lost={} match_status={} match_end_seen={} takeover_gate={} pid0_robot={} "
     "frame_writer_pid={} frame_writer_gate={} view_identity_gate={} takeover_epoch={} "
     "ws_continuity_gate={} capture_recovery_gate={} release_restored={}",
     result, hp0, hp_final, hits, used,

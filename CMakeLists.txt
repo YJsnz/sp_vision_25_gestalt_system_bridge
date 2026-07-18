@@ -7,9 +7,42 @@ set(CMAKE_BUILD_TYPE Release)
 message(STATUS "--------------------CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE}--------------------")
 
 find_package(OpenCV REQUIRED)
-find_package(fmt REQUIRED)
-find_package(spdlog REQUIRED)
-find_package(yaml-cpp REQUIRED)
+option(GESTALT_FETCH_DEPS "Fetch Windows bridge dependencies with CMake" OFF)
+if(WIN32 AND GESTALT_FETCH_DEPS)
+  include(FetchContent)
+  set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(EIGEN_BUILD_DOC OFF CACHE BOOL "" FORCE)
+  set(EIGEN_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+  set(FMT_TEST OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+  set(SPDLOG_FMT_EXTERNAL ON CACHE BOOL "" FORCE)
+  set(YAML_CPP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  set(YAML_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(fmt
+    GIT_REPOSITORY https://github.com/fmtlib/fmt.git
+    GIT_TAG 11.2.0)
+  FetchContent_Declare(spdlog
+    GIT_REPOSITORY https://github.com/gabime/spdlog.git
+    GIT_TAG v1.15.3)
+  FetchContent_Declare(yaml_cpp
+    GIT_REPOSITORY https://github.com/jbeder/yaml-cpp.git
+    GIT_TAG 0.8.0)
+  FetchContent_Declare(eigen
+    GIT_REPOSITORY https://gitlab.com/libeigen/eigen.git
+    GIT_TAG 3.4.0
+    SOURCE_SUBDIR _header_only)
+  FetchContent_Declare(nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG v3.11.3)
+  FetchContent_MakeAvailable(fmt spdlog yaml_cpp eigen nlohmann_json)
+else()
+  find_package(fmt REQUIRED)
+  find_package(spdlog REQUIRED)
+  find_package(yaml-cpp REQUIRED)
+  find_package(nlohmann_json REQUIRED)
+endif()
 # Modern yaml-cpp installs export yaml-cpp::yaml-cpp; older ones the bare target.
 if(TARGET yaml-cpp::yaml-cpp)
   set(YAMLCPP_TARGET yaml-cpp::yaml-cpp)
@@ -26,12 +59,13 @@ if(WIN32)
   set(GESTALT_EASYWS_DIR "" CACHE PATH "easywsclient sources dir (hpp+cpp)")
   if(GESTALT_EIGEN_INCLUDE)
     set(EIGEN3_INCLUDE_DIR "${GESTALT_EIGEN_INCLUDE}")
+  elseif(GESTALT_FETCH_DEPS)
+    set(EIGEN3_INCLUDE_DIR "${eigen_SOURCE_DIR}")
   else()
     find_package(Eigen3 REQUIRED)
   endif()
 else()
   find_package(Eigen3 REQUIRED)
-  find_package(nlohmann_json REQUIRED)
 endif()
 
 # OpenVINO: only default to the Linux system install when the caller did not
@@ -52,6 +86,13 @@ add_subdirectory(tools)
 add_subdirectory(tasks/auto_aim)
 
 if(WIN32)
+  if(GESTALT_FETCH_DEPS AND NOT GESTALT_EASYWS_DIR)
+    FetchContent_Declare(easywsclient
+      GIT_REPOSITORY https://github.com/dhbaird/easywsclient.git
+      GIT_TAG master)
+    FetchContent_MakeAvailable(easywsclient)
+    set(GESTALT_EASYWS_DIR "${easywsclient_SOURCE_DIR}")
+  endif()
   # ---- gestalt: original auto_aim core + GameIO backend (DXGI capture + WS) ----
   add_executable(gestalt
     src/gestalt.cpp
@@ -62,7 +103,7 @@ if(WIN32)
   target_include_directories(gestalt PRIVATE ${GESTALT_EASYWS_DIR})
   target_link_libraries(gestalt
     ${OpenCV_LIBS} fmt::fmt spdlog::spdlog ${YAMLCPP_TARGET}
-    openvino::runtime auto_aim tools
+    nlohmann_json::nlohmann_json openvino::runtime auto_aim tools
     d3d11 dxgi ws2_32 iphlpapi)
   target_compile_options(gestalt PRIVATE /utf-8)
   target_compile_definitions(gestalt PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES)

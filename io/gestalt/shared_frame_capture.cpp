@@ -232,13 +232,12 @@ bool SharedFrameCapture::init(
       stderr, "[SharedFrameCapture] no IPv4 listener process found for WS port %d\n", ws_port);
     return false;
   }
-  const auto found = find_game_window(listener_pid);
-  if (!found.hwnd) {
-    std::fprintf(
-      stderr, "[SharedFrameCapture] WS pid=%lu has no eligible game viewport\n",
-      static_cast<unsigned long>(listener_pid));
-    return false;
-  }
+  auto found = find_game_window(listener_pid);
+  // The WebSocket listener PID is the authoritative identity for the shared
+  // mapping. A game started from another desktop/session may not expose a
+  // visible top-level HWND here; window discovery is only needed for raising.
+  if (!found.pid) found.pid = listener_pid;
+  if (found.title.empty()) found.title = "pid:" + std::to_string(listener_pid);
   impl_->hwnd = found.hwnd;
   title_ = found.title;
   process_id_ = found.pid;

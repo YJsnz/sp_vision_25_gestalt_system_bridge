@@ -27,6 +27,30 @@
   --setup=0 --mode=ekf --fire=0 --timeout=120 --dumpui=30
 ```
 
+### 蓝方步兵高地前哨站测试
+
+本分支增加了蓝方步兵自动前往地图 4 的 15 号高地，并使用原生
+`sp_vision` 视觉链攻击红方旋转前哨站的测试配置：
+
+```powershell
+.\build\Release\gestalt.exe <ws-port> `
+  .\configs\gestalt_infantry_outpost.yaml `
+  --setup=1 --fire=1 --keyboard=0 --timeout=300 --dumpui=10
+```
+
+一键启动前先编辑 `run-infantry-outpost.ps1`，将
+`XXX\Gestalt_System.exe` 换成游戏实际路径，然后双击：
+
+```text
+start-infantry-outpost.bat
+```
+
+配套文档：
+
+- [`docs/制作步兵高地一键启动脚本.md`](docs/制作步兵高地一键启动脚本.md)
+- [`docs/其他视觉项目对接格式塔桥指南.md`](docs/其他视觉项目对接格式塔桥指南.md)
+- [`docs/格式塔sp_vision接入完整Q&A.md`](docs/格式塔sp_vision接入完整Q&A.md)
+
 主要配置：
 
 - `configs/gestalt_far.yaml`：红方前哨，1280x720、FOV 25°、FXAA、中心 640x640 ROI。
